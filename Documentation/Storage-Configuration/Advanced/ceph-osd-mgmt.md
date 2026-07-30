@@ -86,17 +86,43 @@ kubectl -n rook-ceph scale deployment rook-ceph-operator --replicas=1
 
 To reduce the storage in your cluster or remove a failed OSD on a PVC:
 
-1. Shrink the number of OSDs in the `storageClassDeviceSets` in the CephCluster CR. If you have multiple device sets,
-    you may need to change the index of `0` in this example path.
-    * `kubectl -n rook-ceph patch CephCluster rook-ceph --type=json -p '[{"op": "replace", "path": "/spec/storage/storageClassDeviceSets/0/count", "value":<desired number>}]'`
-    * Reduce the `count` of the OSDs to the desired number. Rook will not take any action to automatically remove the extra OSD(s).
-2. Identify the PVC that belongs to the OSD that is failed or otherwise being removed.
+!!! important
+    **On PVC-based clusters, you must stop the Rook Operator while performing OSD
+    removal steps in order to prevent Rook from detecting the removed OSDs and trying to re-create them
+    before the PVCs and device sets are cleaned up.**
+
+To stop the Rook Operator, run:
+
+```console
+kubectl -n rook-ceph scale deployment rook-ceph-operator --replicas=0
+```
+
+You must perform the steps below to (1) purge the OSD, (2) delete the OSD deployment and PVC, and
+(3) remove the device set from the CephCluster CR before starting the Rook Operator again.
+
+Once you have done that, you can start the Rook operator again with:
+
+```console
+kubectl -n rook-ceph scale deployment rook-ceph-operator --replicas=1
+```
+
+1. Scale down the OSD deployment:
+    * `kubectl -n rook-ceph scale deployment rook-ceph-osd-<ID> --replicas=0`
+2. Purge the OSD from Ceph (see [Purge the OSD manually](#purge-the-osd-manually)).
+    * Mark the OSD `down` and `out`, then purge it: `ceph osd down osd.<ID> && ceph osd out osd.<ID> && ceph osd purge <ID> --yes-i-really-mean-it`
+3. Delete the OSD deployment:
+    * `kubectl delete deployment -n rook-ceph rook-ceph-osd-<ID>`
+4. Identify and delete the orphaned PVC:
     * `kubectl -n rook-ceph get pvc -l ceph.rook.io/DeviceSet=<deviceSet>`
-3. Identify the OSD you desire to remove.
-    * The OSD assigned to the PVC can be found in the labels on the PVC
-    * `kubectl -n rook-ceph get pod -l ceph.rook.io/pvc=<orphaned-pvc> -o yaml | grep ceph-osd-id`
-    * For example, this might return: `ceph-osd-id: "0"`
-    * Remember the OSD ID for purging the OSD below
+    * `kubectl -n rook-ceph delete pvc <orphaned-pvc>`
+5. Remove the device set from the CephCluster CR. If you are removing all OSDs from a device set,
+    delete the entire device set entry from `spec.storage.storageClassDeviceSets`. If you are only removing
+    some OSDs, reduce the `count`:
+    * `kubectl -n rook-ceph patch CephCluster rook-ceph --type=json -p '[{"op": "replace", "path": "/spec/storage/storageClassDeviceSets/0/count", "value":<desired number>}]'`
+
+!!! note
+    The `count` field requires a minimum value of `1`. To remove a device set entirely,
+    delete the whole entry from the CephCluster CR rather than setting `count` to `0`.
 
 If you later increase the count in the device set, note that the operator will create PVCs with the highest index
 that is not currently in use by existing OSD PVCs.
@@ -277,7 +303,7 @@ The replacement is complete once OSD `5` is `up` and `in`. Ceph then backfills t
 
 ## OSD Migration
 
-Ceph does not support changing certain settings on existing OSDs. To support changing these settings on an OSD, the OSD must be destroyed and re-created with the new settings. Rook will automate this by migrating only one OSD at a time. The operator waits for the data to rebalance (PGs to become `active+clean`) before migrating the next OSD. This ensures that there is no data loss. Refer to the [OSD migration](https://github.com/rook/rook/blob/master/design/ceph/osd-migration.md) design doc for more information. 
+Ceph does not support changing certain settings on existing OSDs. To support changing these settings on an OSD, the OSD must be destroyed and re-created with the new settings. Rook will automate this by migrating only one OSD at a time. The operator waits for the data to rebalance (PGs to become `active+clean`) before migrating the next OSD. This ensures that there is no data loss. Refer to the [OSD migration](https://github.com/rook/rook/blob/master/design/ceph/osd-migration.md) design doc for more information.
 
 The following scenarios are supported for OSD migration:
 
@@ -288,7 +314,7 @@ For example:
 ```yaml
 storage:
     migration:
-        confirmation: "yes-really-migrate-osds" 
+        confirmation: "yes-really-migrate-osds"
     storageClassDeviceSets:
         - name: set1
           count: 3
